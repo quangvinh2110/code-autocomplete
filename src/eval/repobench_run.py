@@ -1,3 +1,4 @@
+from typing import Dict, List
 import re
 import os
 import fire
@@ -31,7 +32,7 @@ def construct_prompt(
     
     # --- 1. Group snippets by file path ---
     # We use a dict to preserve insertion order (Python 3.7+)
-    file_groups = {}
+    file_groups: Dict[str, List[str]] = {}
     
     for snippet in data['context']:
         path = snippet['path']
@@ -43,20 +44,21 @@ def construct_prompt(
         file_groups[path].append(code)
 
     # --- 2. Construct cross-file prompt ---
-    cross_file_prompt = f"<repo_name>{data['repo_name']}"
+    cross_file_prompt = f"<repo_name>{data['repo_name']}\n"
 
     for path, snippets in file_groups.items():
         # Add the file header once
-        cross_file_prompt += f"<file_sep>{path}\n"
+        cross_file_prompt += f"<file_sep>{path.strip()}\n"
         # Join all snippets belonging to this file with double newlines
-        cross_file_prompt += "\n\n".join(snippets)
+        cross_file_prompt += "\n\n".join(snippets).strip()
+        cross_file_prompt += "\n"
     
     # --- 3. Construct in-file prompt ---
     # Sanitize inputs
     import_stmt = data['import_statement'].replace('\r', '')
     cropped_code = data['cropped_code'].replace('\r', '').rstrip()
     
-    in_file_prompt = f"<file_sep>{data['file_path']}\n{import_stmt}\n{cropped_code}\n"
+    in_file_prompt = f"<file_sep>{data['file_path'].strip()}\n{import_stmt.strip()}\n{cropped_code.strip()}"
 
     # --- 4. Truncation Logic ---
     if tokenizer is not None and max_token_nums is not None:
