@@ -20,6 +20,8 @@ BASE_URL="http://localhost:${VLLM_PORT}"
 SERVED_MODEL_NAME="${MODEL_NAME}"
 API_KEY="xxx"
 TOKENIZER_PATH="/data/vinhnq7/model_hub/${MODEL_NAME}"  # Adjust if tokenizer path differs from model name
+MODEL_TYPE="starcoder"      # Model type: "starcoder" or "qwencoder"
+PROMPT_FORMAT="codegen"     # Prompt format: "codegen" or "fim"
 LANGUAGE="python"  # python or java
 DATASET_PATH="/data/vinhnq7/zai-code-autocomplete/resources/benchmarks/repobench_${LANGUAGE}_v1.1"
 START_DATE="2023-12-01"
@@ -56,6 +58,8 @@ echo "Port: ${VLLM_PORT}"
 echo "CUDA Devices: ${CUDA_DEVICES}"
 echo "Tensor Parallel Size: ${TENSOR_PARALLEL_SIZE}"
 echo "Language: ${LANGUAGE}"
+echo "Model Type: ${MODEL_TYPE}"
+echo "Prompt Format: ${PROMPT_FORMAT}"
 echo ""
 
 # Create configs directory if it doesn't exist
@@ -106,6 +110,10 @@ batch_size: ${BATCH_SIZE}
 max_concurrent_requests: ${MAX_CONCURRENT_REQUESTS}  # Limit concurrent API requests
 max_retries: ${MAX_RETRIES}                          # Retry failed requests
 retry_delay: ${RETRY_DELAY}                          # Base delay for exponential backoff
+
+# Model Configuration
+model_type: "${MODEL_TYPE}"      # Model type: "starcoder" or "qwencoder"
+prompt_format: "${PROMPT_FORMAT}"  # Prompt format: "codegen" or "fim"
 
 # Output Configuration
 res_dir: "${RES_DIR}"
@@ -202,7 +210,7 @@ echo ""
 # Run evaluation
 source /data/miniconda/bin/activate
 conda activate code-autocomplete
-python run_eval.py --benchmark repobench --config_path "${CONFIG_PATH}"
+nohup python run_eval.py --benchmark repobench --config_path "${CONFIG_PATH}" > "${LOG_DIR}/eval.log" 2>&1 &
 
 EVAL_EXIT_CODE=$?
 

@@ -1,4 +1,4 @@
-from typing import Dict, List
+from typing import Dict, List, Literal
 import re
 import os
 import fire
@@ -9,7 +9,7 @@ import logging
 from datetime import datetime
 from tqdm import tqdm
 from datasets import load_from_disk
-from transformers import AutoTokenizer
+from transformers import PreTrainedTokenizer, AutoTokenizer
 from datasets import DatasetDict, Dataset
 import pandas as pd
 import traceback
@@ -17,21 +17,40 @@ import traceback
 
 def construct_prompt(
     data: dict, 
-    tokenizer= None,
-    max_token_nums: int = 15800
-    ) -> str:
+    tokenizer: PreTrainedTokenizer,
+    max_token_nums: int = 15800,
+    model_type: Literal["starcoder", "qwencoder"] = "starcoder",
+    prompt_format: Literal["codegen", "fim"] = "codegen"
+) -> str:
     """
     Construct the prompt for next line prediction with merged file contexts.
 
     :param data: data point from the dataset
     :param tokenizer: the tokenizer of the evaluation model
     :param max_token_nums: the maximum number of tokens constraint for the prompt
+    :param model_type: "starcoder" or "qwencoder"
+    :param prompt_format: "codegen" or "fim"
 
     :return: the constructed prompt
     """
     
-    # --- 1. Group snippets by file path ---
-    # We use a dict to preserve insertion order (Python 3.7+)
+    # --- 0. Define Special Tokens based on Format ---
+    if model_type == "starcoder":
+        TOKEN_REPO = "<repo_name>"
+        TOKEN_FILE = "<file_sep>"
+        TOKEN_FIM_PRE = "<fim_prefix>"
+        TOKEN_FIM_SUF = "<fim_suffix>"
+        TOKEN_FIM_MID = "<fim_middle>"
+    elif model_type == "qwencoder":
+        TOKEN_REPO = "<|repo_name|>"
+        TOKEN_FILE = "<|file_sep|>"
+        TOKEN_FIM_PRE = "<|fim_prefix|>"
+        TOKEN_FIM_SUF = "<|fim_suffix|>"
+        TOKEN_FIM_MID = "<|fim_middle|>"
+    else:
+        raise ValueError(f"Unknown model_type: {model_type}")
+
+    # --- 1. Group snippets by file path (Cross-file Context) ---
     file_groups: Dict[str, List[str]] = {}
     
     for snippet in data['context']:
@@ -43,22 +62,37 @@ def construct_prompt(
             file_groups[path] = []
         file_groups[path].append(code)
 
-    # --- 2. Construct cross-file prompt ---
-    cross_file_prompt = f"<repo_name>{data['repo_name']}\n"
+    # --- 2. Construct cross-file string ---
+    # Example: <repo_name>{repo_name}\n
+    cross_file_prompt = f"{TOKEN_REPO}{data['repo_name']}\n"
 
     for path, snippets in file_groups.items():
-        # Add the file header once
-        cross_file_prompt += f"<file_sep>{path.strip()}\n"
-        # Join all snippets belonging to this file with double newlines
+        # Example: <file_sep>{path}\n
+        cross_file_prompt += f"{TOKEN_FILE}{path.strip()}\n"
+        # Join snippets from the same file with double newlines
         cross_file_prompt += "\n\n".join(snippets).strip()
         cross_file_prompt += "\n"
     
-    # --- 3. Construct in-file prompt ---
-    # Sanitize inputs
-    import_stmt = data['import_statement'].replace('\r', '')
+    # --- 3. Construct in-file prompt (Target) ---
+    import_stmt = data['import_statement'].replace('\r', '').strip()
     cropped_code = data['cropped_code'].replace('\r', '').rstrip()
     
-    in_file_prompt = f"<file_sep>{data['file_path'].strip()}\n{import_stmt.strip()}\n{cropped_code.strip()}"
+    # Combine imports and code
+    target_content = f"{import_stmt}\n{cropped_code}"
+    target_path = data['file_path'].strip()
+
+    if prompt_format == "fim":
+        # FIM format (StarCoder or QwenCoder)
+        # Structure: <file_sep>path \n <fim_prefix> content <fim_suffix> <fim_middle>
+        in_file_prompt = (
+            f"{TOKEN_FILE}{target_path}\n"
+            f"{TOKEN_FIM_PRE}{target_content}{TOKEN_FIM_SUF}{TOKEN_FIM_MID}"
+        )
+    elif prompt_format == "codegen":
+        # Standard causal format (Codegen)
+        in_file_prompt = f"{TOKEN_FILE}{target_path}\n{target_content}"
+    else:
+        raise ValueError(f"Unknown prompt_format: {prompt_format}")
 
     # --- 4. Truncation Logic ---
     if tokenizer is not None and max_token_nums is not None:
@@ -69,26 +103,24 @@ def construct_prompt(
         exceed_token_nums = cross_file_prompt_token_nums + in_file_prompt_token_nums - max_token_nums
 
         if exceed_token_nums > 0:
-            # split the cross-file prompt into lines
             cross_file_prompt_lines = cross_file_prompt.split("\n")
             
-            # drop lines from end until the extra token number is less than 0
-            # We use an index `cut_idx` to determine where to slice
+            # Use a cut index to slice the list efficiently
             cut_idx = len(cross_file_prompt_lines)
             
+            # Drop lines from the end of the cross-file context
             for i in range(len(cross_file_prompt_lines)-1, -1, -1):
                 exceed_token_nums -= len(tokenizer.encode(cross_file_prompt_lines[i]))
                 if exceed_token_nums < 0:
                     cut_idx = i
                     break
             
-            # join the lines back up to the cut index
             cross_file_prompt = "\n".join(cross_file_prompt_lines[:cut_idx])
     
     # --- 5. Combine and Normalize ---
     prompt = cross_file_prompt + in_file_prompt
 
-    # normalize extra empty lines (more than 2 newlines becomes 2)
+    # Normalize excessive newlines (keep max 2)
     prompt = re.sub(r'\n{4,}', '\n\n', prompt)
 
     return prompt
@@ -337,6 +369,8 @@ async def main_async(config: dict):
         - retry_delay (float): Base delay between retries in seconds (default: 1.0)
         - res_dir (str): Results directory (default: "./results")
         - log_dir (str): Log directory (default: "./logs/eval")
+        - model_type (str): Model type - "starcoder" or "qwencoder" (default: "starcoder")
+        - prompt_format (str): Prompt format - "codegen" or "fim" (default: "codegen")
     """
     # Extract config with defaults
     base_url = config["base_url"]
@@ -358,6 +392,8 @@ async def main_async(config: dict):
     retry_delay = config.get("retry_delay", 1.0)
     res_dir = config.get("res_dir", "./results")
     log_dir = config.get("log_dir", "./logs/eval")
+    model_type = config.get("model_type", "starcoder")
+    prompt_format = config.get("prompt_format", "codegen")
     
     # Set up logging
     os.makedirs(log_dir, exist_ok=True)
@@ -408,6 +444,8 @@ async def main_async(config: dict):
     logger.info(f"  max_retries: {max_retries}")
     logger.info(f"  retry_delay: {retry_delay}")
     logger.info(f"  res_dir: {res_dir}")
+    logger.info(f"  model_type: {model_type}")
+    logger.info(f"  prompt_format: {prompt_format}")
     logger.info(f"  log_file: {log_file}")
     logger.info("="*80)
     
@@ -467,7 +505,13 @@ async def main_async(config: dict):
                         
                         for j, (idx, d) in enumerate(zip(batch_indices, batch_data)):
                             try:
-                                prompt = construct_prompt(d, tokenizer=tokenizer, max_token_nums=max_token_nums)
+                                prompt = construct_prompt(
+                                    d, 
+                                    tokenizer=tokenizer, 
+                                    max_token_nums=max_token_nums,
+                                    model_type=model_type,
+                                    prompt_format=prompt_format
+                                )
                                 valid_prompts.append(prompt)
                                 valid_indices.append(idx)
                                 valid_data_indices.append(j)
